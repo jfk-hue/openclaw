@@ -6,6 +6,7 @@ import type {
   ExecApprovalRequestPayload as InfraExecApprovalRequestPayload,
 } from "../infra/exec-approvals.js";
 import { resolveTimerTimeoutMs } from "../shared/number-coercion.js";
+import type { ExecApprovalRecordStore } from "./exec-approval-store.js";
 
 // Grace period to keep resolved entries for late awaitDecision calls
 const RESOLVED_ENTRY_GRACE_MS = 15_000;
@@ -57,8 +58,38 @@ export type ExecApprovalIdLookupResult =
   | { kind: "ambiguous"; ids: string[] }
   | { kind: "none" };
 
+// Guard persisted records before rehydrating them: a malformed entry (missing
+// id/expiry from a partial write or a hand-edited file) is dropped rather than
+// resurrected as an un-expirable pending approval.
+function isRehydratableRecord<TPayload>(value: unknown): value is ExecApprovalRecord<TPayload> {
+  if (value === null || typeof value !== "object") {
+    return false;
+  }
+  const record = value as Partial<ExecApprovalRecord<TPayload>>;
+  return (
+    typeof record.id === "string" &&
+    record.id.length > 0 &&
+    typeof record.expiresAtMs === "number" &&
+    Number.isFinite(record.expiresAtMs) &&
+    record.resolvedAtMs === undefined
+  );
+}
+
 export class ExecApprovalManager<TPayload = ExecApprovalRequestPayload> {
   private pending = new Map<string, PendingEntry<TPayload>>();
+  private readonly store?: ExecApprovalRecordStore<TPayload>;
+
+  // An optional durable store makes pending approvals survive a gateway
+  // restart: register() persists them and the constructor rehydrates the
+  // unresolved, not-yet-expired set. Without a store the manager is purely
+  // in-memory (the historical behavior used by unit tests and non-gateway
+  // callers).
+  constructor(opts?: { store?: ExecApprovalRecordStore<TPayload> }) {
+    this.store = opts?.store;
+    if (this.store) {
+      this.rehydrateFromStore();
+    }
+  }
 
   create(request: TPayload, timeoutMs: number, id?: string | null): ExecApprovalRecord<TPayload> {
     const now = Date.now();
@@ -95,6 +126,21 @@ export class ExecApprovalManager<TPayload = ExecApprovalRequestPayload> {
       // Already resolved - don't allow re-registration
       throw new Error(`approval id '${record.id}' already resolved`);
     }
+    const promise = this.installPending(record, resolveApprovalTimeoutMs(timeoutMs));
+    // Strict persist: an approval we cannot durably record must fail closed at
+    // the caller rather than become a silent, restart-fragile allow.
+    this.persist(true);
+    return promise;
+  }
+
+  // Build the in-memory pending entry (decision promise + expiry timer) and
+  // index it. Shared by register() for live requests and rehydrateFromStore()
+  // for records reloaded after a restart. Does not persist; callers that mutate
+  // the durable set invoke persist() explicitly.
+  private installPending(
+    record: ExecApprovalRecord<TPayload>,
+    timerDelayMs: number,
+  ): Promise<ExecApprovalDecision | null> {
     let resolvePromise: (decision: ExecApprovalDecision | null) => void;
     let rejectPromise: (err: Error) => void;
     const promise = new Promise<ExecApprovalDecision | null>((resolve, reject) => {
@@ -109,7 +155,6 @@ export class ExecApprovalManager<TPayload = ExecApprovalRequestPayload> {
       timer: null as unknown as ReturnType<typeof setTimeout>,
       promise,
     };
-    const timerDelayMs = resolveApprovalTimeoutMs(timeoutMs);
     entry.timer = setTimeout(() => {
       this.expire(record.id);
     }, timerDelayMs);
@@ -140,6 +185,9 @@ export class ExecApprovalManager<TPayload = ExecApprovalRequestPayload> {
     pending.record.resolvedAtMs = Date.now();
     pending.record.decision = decision;
     pending.record.resolvedBy = resolvedBy ?? null;
+    // Drop the now-resolved record from the durable set so a later restart does
+    // not resurrect it as pending.
+    this.persist(false);
     // Resolve the promise first, then delete after a grace period.
     // This allows in-flight awaitDecision calls to find the resolved entry.
     pending.resolve(decision);
@@ -164,6 +212,7 @@ export class ExecApprovalManager<TPayload = ExecApprovalRequestPayload> {
     pending.record.resolvedAtMs = Date.now();
     pending.record.decision = undefined;
     pending.record.resolvedBy = resolvedBy ?? null;
+    this.persist(false);
     pending.resolve(null);
     scheduleResolvedEntryCleanup(() => {
       if (this.pending.get(recordId) === pending) {
@@ -254,5 +303,44 @@ export class ExecApprovalManager<TPayload = ExecApprovalRequestPayload> {
 
   lookupPendingId(input: string): ExecApprovalIdLookupResult {
     return this.lookupApprovalId(input);
+  }
+
+  // Mirror the current unresolved records into the durable store after every
+  // pending-set mutation. strict=true (registration) propagates write errors so
+  // an approval that cannot be persisted fails closed. strict=false (resolve /
+  // expire) is best-effort: those paths have already applied the decision in
+  // memory and expire() runs in a timer callback, so a failed durable prune must
+  // not throw — stale entries are filtered on the next load and overwritten by
+  // the next successful persist.
+  private persist(strict: boolean): void {
+    if (!this.store) {
+      return;
+    }
+    if (strict) {
+      this.store.save(this.listPendingRecords());
+      return;
+    }
+    try {
+      this.store.save(this.listPendingRecords());
+    } catch {
+      // best-effort durable prune; see method contract above
+    }
+  }
+
+  // Reload pending records after a gateway restart. Expired or malformed records
+  // are skipped (a dropped approval expires to a deny, never a silent allow);
+  // surviving records are re-armed with a timer for their remaining lifetime.
+  private rehydrateFromStore(): void {
+    const store = this.store;
+    if (!store) {
+      return;
+    }
+    const now = Date.now();
+    for (const record of store.loadAll()) {
+      if (!isRehydratableRecord<TPayload>(record) || record.expiresAtMs <= now) {
+        continue;
+      }
+      this.installPending(record, resolveApprovalTimeoutMs(record.expiresAtMs - now));
+    }
   }
 }

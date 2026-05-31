@@ -1,6 +1,9 @@
+import path from "node:path";
+import { resolveStateDir } from "../config/paths.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { isTruthyEnvValue } from "../infra/env.js";
 import { createExecApprovalForwarder } from "../infra/exec-approval-forwarder.js";
+import type { ExecApprovalRequestPayload } from "../infra/exec-approvals.js";
 import { type PluginApprovalRequestPayload } from "../infra/plugin-approvals.js";
 import {
   resolveCommandSecretsFromActiveRuntimeSnapshot,
@@ -18,6 +21,7 @@ import {
 } from "./config-reload-plan.js";
 import { createExecApprovalIosPushDelivery } from "./exec-approval-ios-push.js";
 import { ExecApprovalManager } from "./exec-approval-manager.js";
+import { createFileExecApprovalStore } from "./exec-approval-store.js";
 import type { GatewayRequestHandler, GatewayRequestHandlers } from "./server-methods/types.js";
 import {
   disconnectStaleSharedGatewayAuthClients,
@@ -70,7 +74,13 @@ export function createGatewayAuxHandlers(params: {
   stopChannel: (name: ChannelKind) => Promise<void>;
   logChannels: { info: (msg: string) => void };
 }) {
-  const execApprovalManager = new ExecApprovalManager();
+  // Persist pending approvals under the gateway state dir so a restart
+  // rehydrates them instead of dropping in-flight approvals for irreversible
+  // tool calls. Exec and plugin approvals use separate files.
+  const approvalStateDir = resolveStateDir();
+  const execApprovalManager = new ExecApprovalManager<ExecApprovalRequestPayload>({
+    store: createFileExecApprovalStore(path.join(approvalStateDir, "exec-approvals-pending.json")),
+  });
   const execApprovalForwarder = createExecApprovalForwarder();
   const execApprovalIosPushDelivery = createExecApprovalIosPushDelivery({ log: params.log });
   let execApprovalHandlersPromise: Promise<GatewayRequestHandlers> | null = null;
@@ -83,7 +93,11 @@ export function createGatewayAuxHandlers(params: {
         }),
     ));
   const buildReloadPlan = params.buildReloadPlan ?? buildGatewayReloadPlan;
-  const pluginApprovalManager = new ExecApprovalManager<PluginApprovalRequestPayload>();
+  const pluginApprovalManager = new ExecApprovalManager<PluginApprovalRequestPayload>({
+    store: createFileExecApprovalStore(
+      path.join(approvalStateDir, "plugin-approvals-pending.json"),
+    ),
+  });
   let pluginApprovalHandlersPromise: Promise<GatewayRequestHandlers> | null = null;
   const loadPluginApprovalHandlers = () =>
     (pluginApprovalHandlersPromise ??= import("./server-methods/plugin-approval.js").then(
